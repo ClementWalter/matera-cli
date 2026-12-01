@@ -1,6 +1,6 @@
 ---
 name: matera-cli
-description: Read a Matera (syndic de copropriété, app.matera.eu) account from the terminal with the `matera` command — identity and role, document folders, every document the account can see (council members see far more than plain co-owners), general assemblies, accounting years, the general ledger PDF, and a one-shot mirror of all documents into a local folder tree. Read-only; borrows the signed-in browser's access token; `matera auth-sync` saves it to the 1Password vault, so a machine without a browser (a Linux box) can use it for its 15-minute life. Use when the user asks for their copropriété documents, AG convocations or minutes (PV), appels de fonds, factures, devis, the grand livre, or to "download everything from Matera". Triggers - "matera", "syndic matera", "télécharge les docs de la copro", "PV d'AG", "appels de fonds", "grand livre copro".
+description: Read a Matera (syndic de copropriété, app.matera.eu) account from the terminal with the `matera` command — identity and role, document folders, every document the account can see (council members see far more than plain co-owners), general assemblies, accounting years, the general ledger PDF, and a one-shot mirror of all documents into a local folder tree. Read-only; uses its own renewing session made once by `matera login` (a sign-in window, terminal only) or borrows the signed-in browser's access token; `matera auth-sync` hands the CLI session to the 1Password vault so a machine without a browser (a Linux box) takes it over. Use when the user asks for their copropriété documents, AG convocations or minutes (PV), appels de fonds, factures, devis, the grand livre, or to "download everything from Matera". Triggers - "matera", "syndic matera", "télécharge les docs de la copro", "PV d'AG", "appels de fonds", "grand livre copro".
 ---
 
 # matera-cli
@@ -15,33 +15,44 @@ directly: it is a PEP 723 script and `uv` resolves its pinned dependencies.
 
 ## Authentication
 
-Matera access tokens live 15 minutes. Each run takes the first of:
+Matera access tokens live 15 minutes; refresh tokens about 56 days and are
+single-use (each renewal returns a new pair). Each run takes the first of:
 
 1. `MATERA_ACCESS_TOKEN`;
-2. the current access token in the IndexedDB of a signed-in Chromium browser
-   (Chrome, Arc, Brave, Edge, Dia). The Matera web app renews it itself. A new one
-   is kept in `~/.config/matera-cli/config.json` (chmod 600) only. The vault
-   (1Password Document `matera-cli config.json`) is written by `matera
-   auth-sync` alone, through `claudine-secret auth save matera` on stdin; on the
-   Mac that asks for Touch ID, so ordinary runs never prompt;
-3. the saved session, freshest of the vault (`claudine-secret auth load
-   matera`) and the local copy. This is the path on a machine without a
-   browser.
+2. the CLI session in `~/.config/matera-cli/config.json` (key `cli`), made by
+   `matera login` and renewed by the CLI itself under a file lock, one
+   renewal per refresh token;
+3. the current access token in the IndexedDB of a signed-in Chromium browser
+   (Chrome, Arc, Brave, Edge, Dia), read but never renewed; kept in the local
+   config only;
+4. the CLI session in the vault (`claudine-secret auth load matera`), taken
+   over by a machine without a browser and from then on kept and renewed
+   locally. A machine never takes back a session it handed over;
+5. a saved browser token (vault or local) while it lives.
 
+- `matera login` is for the terminal and needs the person: it opens a
+  throwaway Chrome window on https://app.matera.eu/users/sign_in (the form
+  requires reCAPTCHA, so no terminal-only sign-in exists), the person signs in,
+  the CLI keeps the token pair, closes the window and deletes its profile. It
+  never sees or stores the password. Never run it on the user's behalf.
+- `matera auth-sync` is the only vault write (Document `matera-cli
+  config.json`, through `claudine-secret auth save matera` on stdin; Touch ID on
+  the Mac). It hands the CLI session over: the Mac then uses the browser again
+  and the box takes the session over on its next run. Exit 3 = still pending.
+- One CLI session serves one machine. To (re)seed the box, the user runs on the
+  Mac: `matera login`, then `matera auth-sync`. Never copy a config file to a
+  second machine: the second renewal from one refresh token is rejected.
 - Start with `matera connect --json`: it reports the person, the source
-  (`chrome:Default`, `vault`, `local`, `env`) and when the token expires.
-- On the Mac, on `No live Matera token` or `401`, ask the user to open or
-  reload https://app.matera.eu in Chrome while signed in, then retry. Do not
-  loop.
-- On a box, on `saved Matera session ... expired` or `401`: the user signs in
-  on the Mac's browser and runs `matera auth-sync` there; the box then has 15
-  minutes. Do not loop.
-- `matera auth-status [--json]` reports where the saved session lives, whether
-  the local copy is newer than the vault (pending), and when the local copy expires. No secrets.
-- `matera auth-sync` saves the browser's live token and pushes it to the vault;
-  it exits 3 while the sync is still pending.
+  (`cli`, `cli:vault`, `chrome:Default`, `vault`, `local`, `env`) and when the
+  token expires. `matera auth-status [--json]` reports which session is in use
+  (`in_use`), the CLI session's expiries, whether it was handed over, and
+  pending sync. No secrets.
+- On `Matera rejected the CLI session` or `CLI session expired` on the box: ask
+  the user to re-seed it from the Mac as above. Do not loop.
+- On the Mac, on `No live Matera token` or `401`: ask the user to run `matera
+  login`, or to open or reload https://app.matera.eu in Chrome, then retry.
 - Never call `/api/v1/auth/refresh_token` with the browser's refresh token:
-  refresh tokens are single-use, and consuming it signs the browser out.
+  consuming it signs the browser out.
 
 ## Output conventions
 
@@ -56,7 +67,7 @@ Matera access tokens live 15 minutes. Each run takes the first of:
 ```bash
 # Read
 matera connect --json                       # is a live token available? who is it? from where?
-matera auth-status --json                   # saved session: source, pending sync, expiry
+matera auth-status --json                   # session in use, CLI session expiries, pending sync
 matera whoami --json                        # person, role (owner/council), building id
 matera folders                              # folder tree with document counts
 matera documents --folder 'Mes assemblées'  # filters are client-side, case-insensitive
@@ -66,8 +77,11 @@ matera documents --owners-only              # only what every co-owner can see
 matera assemblies                           # AG ids, dates, status
 matera exercices                            # accounting years and approval status
 
+# Terminal only (needs the person; not an MCP tool)
+matera login                                # sign in once in a throwaway Chrome window
+
 # Local writes (vault, downloads)
-matera auth-sync                            # push the browser's session to the vault (exit 3 = pending)
+matera auth-sync                            # push sessions to the vault, hand the CLI one over (exit 3 = pending)
 matera download 7521821 7984796 --target-dir ~/Downloads/matera
 matera download 7521821 -o pv.pdf --json    # {"id", "path"}
 matera ledger 2025 -o grand-livre-2025.pdf  # general ledger PDF of a year

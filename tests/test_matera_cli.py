@@ -4,13 +4,14 @@
 # dependencies = [
 #     "click==8.3.3",
 #     "requests==2.34.2",
+#     "websocket-client==1.9.2",
 #     "pytest==9.1.1",
 # ]
 #
 # [tool.uv]
 # exclude-newer = "2026-10-27T00:00:00Z"
 # ///
-"""Offline tests for matera-cli: token discovery, saved sessions, normalization, sync planning, CLI output."""
+"""Offline tests for matera-cli: token discovery, saved and CLI sessions, normalization, sync planning, CLI output."""
 
 import base64
 import importlib.machinery
@@ -344,6 +345,394 @@ def test_auth_sync_without_session_fails(m, no_browser, broker):
 
 def test_auth_sync_without_broker_fails(m, browser):
     assert "claudine-secret" in CliRunner().invoke(m.cli, ["auth-sync"]).output
+
+
+# --- the CLI's own session (`matera login`) ---------------------------------
+
+def refresh_token(offset=10**6):
+    return jwt({"aud": "https://api-core.matera.eu/api/v1/auth/refresh_token", "exp": int(time.time()) + offset})
+
+
+def cli_access(offset=600):
+    return jwt({"aud": "commonhold", "building_id": 1, "person_id": 7, "type": "owner",
+                "exp": int(time.time()) + offset})
+
+
+def cli_session(m, access_offset=600, issued_at="2026-11-01T00:00:00Z", seq=0, refresh=None):
+    return m.cli_record(cli_access(access_offset), refresh or refresh_token(), issued_at=issued_at, seq=seq)
+
+
+@pytest.fixture
+def rotations(m, monkeypatch):
+    """Stub of the refresh call: records each record it spends and returns its successor."""
+    spent = []
+
+    def fake_rotate(rec, session=None):
+        spent.append(rec)
+        return m.cli_record(cli_access(), refresh_token(), issued_at=rec["issued_at"], seq=rec["seq"] + 1)
+
+    monkeypatch.setattr(m, "rotate", fake_rotate)
+    return spent
+
+
+@pytest.fixture
+def rejecting(m, monkeypatch):
+    """Stub of the refresh call that Matera refuses for every refresh token but `fresh-seed`'s."""
+    spent = []
+
+    def fake_rotate(rec, session=None):
+        spent.append(rec)
+        if rec["issued_at"] != "2026-11-20T00:00:00Z":
+            raise m.SessionRejected(401)
+        return m.cli_record(cli_access(), refresh_token(), issued_at=rec["issued_at"], seq=rec["seq"] + 1)
+
+    monkeypatch.setattr(m, "rotate", fake_rotate)
+    return spent
+
+
+class StubRefreshSession:
+    """requests.Session stand-in answering the refresh call with a canned status and body."""
+
+    def __init__(self, status, body):
+        self.status, self.body, self.calls = status, body, []
+
+    def request(self, method, url, **kwargs):
+        self.calls.append({"method": method, "url": url, **kwargs})
+        return type("R", (), {"status_code": self.status, "ok": self.status < 400, "text": json.dumps(self.body)})()
+
+
+def test_tokens_from_sign_in_answer(m):
+    assert m.tokens_from_body(json.dumps({"location": "/", "access_token": "a", "refresh_token": "r"})) == ("a", "r")
+
+
+def test_tokens_from_refresh_answer(m):
+    assert m.tokens_from_body(json.dumps({"result": {"access_token": "a", "refresh_token": "r"}})) == ("a", "r")
+
+
+@pytest.mark.parametrize("text", ["not json", "[]", json.dumps({"access_token": "a"}), json.dumps({"code": "invalid_captcha"})])
+def test_tokens_from_body_without_pair(m, text):
+    assert m.tokens_from_body(text) is None
+
+
+@pytest.mark.parametrize("method, url, expected", [
+    ("POST", "https://api-core.matera.eu/users/sign_in", True),
+    ("POST", "https://api-core.matera.eu/api/v1/auth/refresh_token?person_id=7&type=owner", True),
+    ("GET", "https://api-core.matera.eu/users/sign_in", False),
+    ("POST", "https://api-core.matera.eu/api/v1/otp", False),
+])
+def test_is_token_request(m, method, url, expected):
+    assert m.is_token_request(method, url) is expected
+
+
+def test_chrome_binary_explicit_wins(m):
+    assert m.chrome_binary("/opt/chrome") == "/opt/chrome"
+
+
+def test_chrome_binary_unknown_platform(m):
+    assert m.chrome_binary(None, platform="plan9") is None
+
+
+def test_chrome_command_uses_throwaway_profile(m, tmp_path):
+    assert f"--user-data-dir={tmp_path}" in m.chrome_command("chrome", tmp_path)
+
+
+def test_chrome_command_lets_chrome_pick_the_port(m, tmp_path):
+    assert "--remote-debugging-port=0" in m.chrome_command("chrome", tmp_path)
+
+
+def test_cli_record_reads_refresh_expiry(m):
+    refresh = jwt({"exp": NOW})
+    assert m.cli_record(cli_access(), refresh)["refresh_expires_at"] == m.iso_time(NOW)
+
+
+def test_cli_record_opaque_refresh_has_no_expiry(m):
+    assert m.cli_record(cli_access(), "opaque")["refresh_expires_at"] is None
+
+
+def test_newest_cli_local_wins_tie(m):
+    local, vault = cli_session(m), cli_session(m)
+    assert m.newest_cli(local, vault) is local
+
+
+def test_newest_cli_rotated_local_beats_vault_seed(m):
+    local, vault = cli_session(m, seq=3), cli_session(m, seq=0)
+    assert m.newest_cli(local, vault) is local
+
+
+def test_newest_cli_newer_login_in_vault_wins(m):
+    local, vault = cli_session(m, seq=9), cli_session(m, issued_at="2026-11-20T00:00:00Z")
+    assert m.newest_cli(local, vault) is vault
+
+
+def test_rotate_spends_the_refresh_token_as_bearer(m):
+    rec = cli_session(m, access_offset=-60)
+    stub = StubRefreshSession(200, {"result": {"access_token": cli_access(), "refresh_token": refresh_token()}})
+    m.rotate(rec, session=stub)
+    assert stub.calls[0]["headers"]["Authorization"] == f"Bearer {rec['refresh_token']}"
+
+
+def test_rotate_sends_person_and_type_like_the_web_app(m):
+    stub = StubRefreshSession(200, {"result": {"access_token": cli_access(), "refresh_token": refresh_token()}})
+    m.rotate(cli_session(m, access_offset=-60), session=stub)
+    assert stub.calls[0]["params"] == {"person_id": 7, "type": "owner"}
+
+
+def test_rotate_counts_the_rotation(m):
+    stub = StubRefreshSession(200, {"result": {"access_token": cli_access(), "refresh_token": refresh_token()}})
+    assert m.rotate(cli_session(m, seq=4), session=stub)["seq"] == 5
+
+
+def test_rotate_rejected_raises(m):
+    with pytest.raises(m.SessionRejected):
+        m.rotate(cli_session(m), session=StubRefreshSession(401, {"error": "nope"}))
+
+
+def test_rotate_is_never_retried(m):
+    stub = StubRefreshSession(502, {})
+    with pytest.raises(click.ClickException):
+        m.rotate(cli_session(m), session=stub)
+    assert len(stub.calls) == 1
+
+
+def test_live_cli_session_is_used(m, no_browser, isolated_config):
+    rec = cli_session(m)
+    m.write_local({"cli": rec})
+    assert m.resolve_token() == ("cli", rec["access_token"])
+
+
+def test_cli_session_wins_over_browser(m, browser, isolated_config):
+    m.write_local({"cli": cli_session(m)})
+    assert m.resolve_token()[0] == "cli"
+
+
+def test_expired_cli_session_is_rotated(m, no_browser, rotations):
+    m.write_local({"cli": cli_session(m, access_offset=-60)})
+    m.resolve_token()
+    assert len(rotations) == 1
+
+
+def test_rotated_session_is_saved_locally(m, no_browser, rotations, isolated_config):
+    m.write_local({"cli": cli_session(m, access_offset=-60)})
+    _, token = m.resolve_token()
+    assert json.loads(isolated_config.read_text())["cli"]["access_token"] == token
+
+
+def test_rotated_token_is_not_spent_twice(m, no_browser, rotations):
+    m.write_local({"cli": cli_session(m, access_offset=-60)})
+    m.resolve_token()
+    m.resolve_token()
+    assert len(rotations) == 1
+
+
+def test_rotation_keeps_the_browser_token(m, no_browser, rotations, isolated_config):
+    m.write_local({"cli": cli_session(m, access_offset=-60), "access_token": "browser-copy"})
+    m.resolve_token()
+    assert json.loads(isolated_config.read_text())["access_token"] == "browser-copy"
+
+
+def test_browser_token_keeps_the_cli_session(m, browser, isolated_config):
+    m.write_local({"cli_released": "2026-11-01T00:00:00Z"})
+    m.resolve_token()
+    assert json.loads(isolated_config.read_text())["cli_released"] == "2026-11-01T00:00:00Z"
+
+
+def test_box_takes_over_the_vault_session(m, no_browser, broker):
+    (broker / "vault.json").write_text(json.dumps({"cli": cli_session(m)}))
+    assert m.resolve_token()[0] == "cli:vault"
+
+
+def test_taken_over_session_is_kept_locally(m, no_browser, broker, isolated_config):
+    rec = cli_session(m)
+    (broker / "vault.json").write_text(json.dumps({"cli": rec}))
+    m.resolve_token()
+    assert json.loads(isolated_config.read_text())["cli"] == rec
+
+
+def test_take_over_reads_past_the_broker_cache(m, no_browser, broker):
+    (broker / "vault.json").write_text(json.dumps({}))
+    (broker / "vault-fresh.json").write_text(json.dumps({"cli": cli_session(m)}))
+    assert m.resolve_token()[0] == "cli:vault"
+
+
+def test_machine_with_browser_does_not_take_over(m, browser, broker):
+    (broker / "vault.json").write_text(json.dumps({"cli": cli_session(m)}))
+    assert m.resolve_token()[0] == "chrome:Default"
+
+
+def test_handed_over_session_is_not_taken_back(m, no_browser, broker):
+    rec = cli_session(m)
+    (broker / "vault.json").write_text(json.dumps({"cli": rec}))
+    m.write_local({"cli_released": rec["issued_at"]})
+    with pytest.raises(click.ClickException, match="no saved session"):
+        m.resolve_token()
+
+
+def test_local_rotated_copy_beats_vault_seed(m, no_browser, broker, rotations):
+    (broker / "vault.json").write_text(json.dumps({"cli": cli_session(m, access_offset=-60, seq=0)}))
+    m.write_local({"cli": cli_session(m, access_offset=-60, seq=3)})
+    m.resolve_token()
+    assert rotations[0]["seq"] == 3
+
+
+def test_newer_login_in_vault_replaces_local(m, no_browser, broker, rotations):
+    (broker / "vault.json").write_text(json.dumps({"cli": cli_session(m, issued_at="2026-11-20T00:00:00Z")}))
+    m.write_local({"cli": cli_session(m, access_offset=-60, seq=3)})
+    assert m.resolve_token()[0] == "cli:vault"
+
+
+def test_rejected_session_names_the_fix(m, no_browser, rejecting):
+    m.write_local({"cli": cli_session(m, access_offset=-60)})
+    with pytest.raises(click.ClickException, match="matera login"):
+        m.resolve_token()
+
+
+def test_rejected_session_falls_back_to_newer_vault_login(m, no_browser, broker, rejecting):
+    (broker / "vault-fresh.json").write_text(json.dumps(
+        {"cli": cli_session(m, access_offset=-60, issued_at="2026-11-20T00:00:00Z")}))
+    m.write_local({"cli": cli_session(m, access_offset=-60)})
+    assert m.resolve_token()[0] == "cli:vault"
+
+
+def test_expired_refresh_token_names_the_fix(m, no_browser, rotations):
+    m.write_local({"cli": cli_session(m, access_offset=-60, refresh=refresh_token(-60))})
+    with pytest.raises(click.ClickException, match="matera login"):
+        m.resolve_token()
+
+
+def test_expired_refresh_token_is_not_spent(m, no_browser, rotations):
+    m.write_local({"cli": cli_session(m, access_offset=-60, refresh=refresh_token(-60))})
+    with pytest.raises(click.ClickException):
+        m.resolve_token()
+    assert rotations == []
+
+
+def test_401_on_cli_session_names_login(m):
+    client = m.Matera("t", "cli", session=Stub401Session())
+    with pytest.raises(click.ClickException, match="matera login"):
+        client.get("/api/v1/context")
+
+
+def test_auth_sync_pushes_the_cli_session(m, no_browser, broker):
+    rec = cli_session(m)
+    m.write_local({"cli": rec})
+    CliRunner().invoke(m.cli, ["auth-sync"])
+    assert json.loads((broker / "saved.json").read_text())["cli"]["refresh_token"] == rec["refresh_token"]
+
+
+def test_auth_sync_keeps_refresh_token_out_of_argv(m, no_browser, broker):
+    rec = cli_session(m)
+    m.write_local({"cli": rec})
+    CliRunner().invoke(m.cli, ["auth-sync"])
+    assert rec["refresh_token"] not in json.dumps(broker_calls(broker))
+
+
+def test_auth_sync_hands_the_cli_session_over(m, no_browser, broker, isolated_config):
+    m.write_local({"cli": cli_session(m)})
+    CliRunner().invoke(m.cli, ["auth-sync"])
+    assert "cli" not in json.loads(isolated_config.read_text())
+
+
+def test_auth_sync_remembers_what_it_handed_over(m, no_browser, broker, isolated_config):
+    rec = cli_session(m)
+    m.write_local({"cli": rec})
+    CliRunner().invoke(m.cli, ["auth-sync"])
+    assert json.loads(isolated_config.read_text())["cli_released"] == rec["issued_at"]
+
+
+def test_auth_sync_keeps_cli_session_while_pending(m, no_browser, broker, isolated_config):
+    (broker / "pending").touch()
+    m.write_local({"cli": cli_session(m)})
+    CliRunner().invoke(m.cli, ["auth-sync"])
+    assert "cli" in json.loads(isolated_config.read_text())
+
+
+def test_auth_sync_keeps_a_handed_over_session_in_the_vault(m, browser, broker):
+    rec = cli_session(m)
+    (broker / "vault.json").write_text(json.dumps({"cli": rec}))
+    m.write_local({"cli_released": rec["issued_at"]})
+    CliRunner().invoke(m.cli, ["auth-sync"])
+    assert json.loads((broker / "saved.json").read_text())["cli"] == rec
+
+
+def test_auth_status_reports_cli_session_in_use(m, no_browser):
+    m.write_local({"cli": cli_session(m)})
+    assert json.loads(CliRunner().invoke(m.cli, ["auth-status", "--json"]).output)["in_use"] == "cli"
+
+
+def test_auth_status_reports_cli_refresh_expiry(m, no_browser):
+    rec = cli_session(m)
+    m.write_local({"cli": rec})
+    out = json.loads(CliRunner().invoke(m.cli, ["auth-status", "--json"]).output)
+    assert out["cli_refresh_expires_at"] == rec["refresh_expires_at"]
+
+
+def test_auth_status_never_prints_the_refresh_token(m, no_browser):
+    rec = cli_session(m)
+    m.write_local({"cli": rec})
+    assert rec["refresh_token"] not in CliRunner().invoke(m.cli, ["auth-status"]).output
+
+
+def test_auth_status_reports_takeover_pending(m, no_browser, broker):
+    (broker / "vault.json").write_text(json.dumps({"cli": cli_session(m)}))
+    assert json.loads(CliRunner().invoke(m.cli, ["auth-status", "--json"]).output)["in_use"] == "cli:vault"
+
+
+class StubContextClient:
+    """Matera client stand-in answering /api/v1/context."""
+
+    def __init__(self, token, source):
+        self.access_token, self.source = token, source
+
+    def json(self, path, params=None):
+        return {"result": {"person": {"full_name": "Someone Example"}}}
+
+
+@pytest.fixture
+def signed_in(m, monkeypatch):
+    """`matera login` with the browser window replaced by a canned token pair."""
+    pair = (cli_access(), refresh_token())
+    monkeypatch.setattr(m, "chrome_binary", lambda explicit=None: "chrome")
+    monkeypatch.setattr(m, "browser_login", lambda binary, timeout: pair)
+    monkeypatch.setattr(m, "Matera", StubContextClient)
+    return pair
+
+
+def test_login_saves_the_cli_session(m, signed_in, isolated_config):
+    CliRunner().invoke(m.cli, ["login"])
+    assert json.loads(isolated_config.read_text())["cli"]["refresh_token"] == signed_in[1]
+
+
+def test_login_session_is_private(m, signed_in, isolated_config):
+    CliRunner().invoke(m.cli, ["login"])
+    assert stat.S_IMODE(isolated_config.stat().st_mode) == 0o600
+
+
+def test_login_never_prints_tokens(m, signed_in):
+    out = CliRunner().invoke(m.cli, ["login", "--json"]).output
+    assert signed_in[1] not in out
+
+
+def test_login_marks_pending_when_vault_exists(m, signed_in, broker, isolated_config):
+    CliRunner().invoke(m.cli, ["login"])
+    assert isolated_config.with_suffix(".pending").exists()
+
+
+def test_login_does_not_write_the_vault(m, signed_in, broker):
+    CliRunner().invoke(m.cli, ["login"])
+    assert broker_calls(broker) == []
+
+
+def test_login_without_display_names_the_fix(m, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    assert "matera auth-sync" in CliRunner().invoke(m.cli, ["login"]).output
+
+
+def test_login_without_chrome_names_the_fix(m, monkeypatch):
+    monkeypatch.setattr(m, "chrome_binary", lambda explicit=None: None)
+    monkeypatch.setenv("DISPLAY", ":0")
+    assert "--chrome" in CliRunner().invoke(m.cli, ["login"]).output
 
 
 @pytest.mark.parametrize("value, expected", [
