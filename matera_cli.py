@@ -4,6 +4,7 @@
 # dependencies = [
 #     "click==8.3.3",
 #     "requests==2.34.2",
+#     "websocket-client==1.9.2",
 # ]
 #
 # [tool.uv]
@@ -13,15 +14,24 @@
 
 Matera publishes no API. Its web app (app.matera.eu) talks to a private JSON API
 at api-core.matera.eu authenticated by JWT access tokens that live 15 minutes.
-The web app keeps its current access token in IndexedDB and renews it itself, so
-this CLI reads that token out of a signed-in Chromium browser and never mints
-one. Refresh tokens are single-use: consuming the browser's would sign it out.
-Files are served from pre-signed URLs, so only listing needs the token.
+Refresh tokens (about 56 days) are single-use: each refresh returns a new pair
+and consuming someone else's signs that holder out.
 
-A browser token is also kept in ~/.config/matera-cli/config.json, and
-`matera auth-sync` pushes it to the vault through the shared vault contract (the
-`claudine-secret` broker), so a machine without a browser can use it until it
-expires.
+Two kinds of session:
+
+- the CLI's own session, made by `matera login`: a throwaway browser window
+  where the person signs in (the sign-in form requires reCAPTCHA, so it cannot
+  be posted from a terminal); the CLI keeps the resulting access and refresh
+  tokens and renews them itself. One such session serves one machine.
+- the browser's: the current access token the signed-in web app keeps in
+  IndexedDB, read but never renewed, so the browser is never signed out.
+
+Both live in ~/.config/matera-cli/config.json (chmod 600). `matera auth-sync`,
+the only vault write, pushes that file to the vault through the shared vault
+contract (the `claudine-secret` broker) and hands the CLI session over: the
+first machine without a browser that needs it takes it over and from then on
+keeps its own rotated copy. Files are served from pre-signed URLs, so only
+listing needs a token.
 
 Reads: identity, document folders, documents (every file the account can see,
 council members included), general assemblies, accounting years and their
@@ -31,6 +41,8 @@ general ledger PDF. `sync` mirrors every document into a local folder tree.
 from __future__ import annotations
 
 import base64
+import contextlib
+import fcntl
 import json as jsonlib
 import logging
 import mimetypes
@@ -47,11 +59,17 @@ from pathlib import Path
 
 import click
 import requests
+import websocket  # websocket-client
 
 log = logging.getLogger("matera")
 
 API = "https://api-core.matera.eu"
 UA = "matera-cli (+https://github.com/ClementWalter/matera-cli)"
+SIGN_IN_PAGE = "https://app.matera.eu/users/sign_in"
+SIGN_IN_API = API + "/users/sign_in"
+REFRESH_API = API + "/api/v1/auth/refresh_token"
+
+
 def default_out() -> Path:
     """$MATERA_DOWNLOAD_DIR (the extension's Download folder setting), else ~/Downloads/matera."""
     value = os.environ.get("MATERA_DOWNLOAD_DIR", "").strip()
@@ -84,7 +102,11 @@ LOGIN_HINT = (
 )
 SYNC_HINT = (
     "Sign in at https://app.matera.eu in the Mac's browser, run `matera auth-sync` there, "
-    "then retry here within 15 minutes (Matera access tokens live 15 minutes)."
+    "then retry here within 15 minutes; for a session that renews itself, run `matera login` on the Mac first."
+)
+CLI_HINT = (
+    "Run `matera login` on the Mac and sign in in the window it opens. For a machine without a browser, "
+    "then run `matera auth-sync` on the Mac: that machine takes the session over on its next run."
 )
 CONFIG_PATH = Path.home() / ".config" / "matera-cli" / "config.json"
 
@@ -201,10 +223,11 @@ def read_local() -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def write_local(cfg: dict) -> None:
+def write_local(cfg: dict, pending: bool = True) -> None:
     """Atomic chmod-600 write, with a `.pending` marker until the vault has it."""
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    CONFIG_PATH.with_suffix(".pending").touch(mode=0o600)
+    if pending:
+        CONFIG_PATH.with_suffix(".pending").touch(mode=0o600)
     fd, tmp = tempfile.mkstemp(prefix=".auth-", dir=CONFIG_PATH.parent)
     try:
         with os.fdopen(fd, "w") as fh:
@@ -236,9 +259,10 @@ def remember_browser_session(token: str, browser: str) -> None:
     write asks for Touch ID, and the browser renews its token every 15 minutes.
     The `.pending` marker stays while a vault exists that lacks this copy.
     """
-    if read_local().get("access_token") == token:
+    local = read_local()
+    if local.get("access_token") == token:
         return
-    write_local(session_config(token, browser))
+    write_local(local | session_config(token, browser))
     if not Path(broker_helper()).exists():
         CONFIG_PATH.with_suffix(".pending").unlink(missing_ok=True)  # no vault here: the file is the source
 
@@ -263,33 +287,369 @@ def saved_token() -> tuple[str, str]:
     if not found:
         raise click.ClickException(
             f"No live Matera token in any local browser and no saved session. {LOGIN_HINT} "
-            f"On a machine without a browser: {SYNC_HINT}")
+            f"On a machine without a browser: {CLI_HINT}")
     source, cfg = max(found, key=lambda sc: token_expiry(sc[1]["access_token"]))
     token = cfg["access_token"]
     if not is_live(token):
         raise click.ClickException(
-            f"The saved Matera session ({source}) expired at {iso_time(token_expiry(token))}. {SYNC_HINT}")
+            f"The saved Matera session ({source}) expired at {iso_time(token_expiry(token))}. {CLI_HINT}")
     return source, token
 
 
+# --------------------------------------------------------------------------- #
+# The CLI's own session (`matera login`)
+# --------------------------------------------------------------------------- #
+class SessionRejected(Exception):
+    """Matera refused a refresh token: signed out, expired, or already consumed."""
+
+
+def cli_record(access: str, refresh: str, issued_at: str | None = None, seq: int = 0) -> dict:
+    """A CLI session; (issued_at, seq) orders copies of it: a login, then each rotation."""
+    refresh_exp = token_expiry(refresh)
+    return {
+        "access_token": access,
+        "refresh_token": refresh,
+        "access_expires_at": iso_time(token_expiry(access)),
+        "refresh_expires_at": iso_time(refresh_exp) if refresh_exp else None,
+        "issued_at": issued_at or iso_time(time.time()),
+        "seq": seq,
+    }
+
+
+def cli_order(rec: dict) -> tuple[str, int]:
+    return rec.get("issued_at") or "", rec.get("seq") or 0
+
+
+def newest_cli(local: dict | None, vault: dict | None) -> dict | None:
+    """The newer of two copies; the local one wins a tie because it is the one this machine rotates."""
+    if not vault:
+        return local
+    if not local:
+        return vault
+    return vault if cli_order(vault) > cli_order(local) else local
+
+
+def refresh_usable(rec: dict, now: float | None = None) -> bool:
+    """False only when the refresh token's own expiry has passed (an opaque token counts as usable)."""
+    exp = token_expiry(rec.get("refresh_token"))
+    return not exp or exp > (time.time() if now is None else now)
+
+
+@contextlib.contextmanager
+def session_lock():
+    """Serialize refreshes across processes: a refresh token must never be spent twice."""
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with open(CONFIG_PATH.with_suffix(".lock"), "a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def rotate(rec: dict, session: requests.Session | None = None) -> dict:
+    """Spend the refresh token once (never retried) and return the next copy of the session.
+
+    The web app sends the access token's person_id and type as query parameters.
+    """
+    claims = jwt_claims(rec["access_token"])
+    params = {k: claims[k] for k in ("person_id", "type") if claims.get(k) is not None}
+    headers = {"Authorization": f"Bearer {rec['refresh_token']}", "User-Agent": UA,
+               "Accept": "application/json", "Origin": "https://app.matera.eu"}
+    try:
+        r = (session or requests.Session()).request("POST", REFRESH_API, params=params, headers=headers,
+                                                    timeout=TIMEOUT)
+    except requests.RequestException as exc:
+        raise click.ClickException(f"Could not reach Matera to renew the CLI session ({exc}); retry.") from exc
+    if r.status_code in (401, 403):
+        raise SessionRejected(r.status_code)
+    if not r.ok:
+        raise click.ClickException(f"{r.status_code} — renewing the CLI session failed; retry later.")
+    pair = tokens_from_body(r.text)
+    if not pair:
+        raise click.ClickException("Matera's refresh answer carried no token pair; retry later.")
+    return cli_record(*pair, issued_at=rec.get("issued_at"), seq=(rec.get("seq") or 0) + 1)
+
+
+def vault_cli(refresh: bool = False) -> dict | None:
+    rec = auth_broker("load", refresh=refresh).get("cli")
+    return rec if isinstance(rec, dict) and rec.get("refresh_token") else None
+
+
+def adoptable(rec: dict | None, local: dict) -> dict | None:
+    """A vault copy this machine may use: never one it handed over itself."""
+    if rec and rec.get("issued_at") != local.get("cli_released"):
+        return rec
+    return None
+
+
+def save_cli(rec: dict) -> None:
+    write_local(read_local() | {"cli": rec})
+
+
+def cli_session_token(adopt: bool) -> tuple[str, str] | None:
+    """(source, access token) from the CLI session, renewing it when expired; None when there is none.
+
+    Without a local copy, the vault's is taken over only when `adopt` is set.
+    Once used here, the copy is kept and rotated locally: the vault's copy then
+    holds a spent refresh token, so a vault copy only wins when it is newer.
+    """
+    with session_lock():
+        local = read_local()
+        mine = local.get("cli") if isinstance(local.get("cli"), dict) else None
+        if not mine and not adopt:
+            return None
+        if mine and is_live(mine.get("access_token")):
+            return "cli", mine["access_token"]
+        theirs = adoptable(vault_cli(), local)
+        if not mine and not theirs:
+            theirs = adoptable(vault_cli(refresh=True), local)
+        current = newest_cli(mine, theirs)
+        if current is None:
+            return None
+        source = "cli" if current is mine else "cli:vault"
+        if is_live(current.get("access_token")):
+            save_cli(current)
+            return source, current["access_token"]
+        try:
+            fresh = renew(current)
+        except SessionRejected:
+            # A newer login may sit in the vault behind the broker's cache.
+            seed = adoptable(vault_cli(refresh=True), local)
+            if not seed or cli_order(seed) <= cli_order(current):
+                raise click.ClickException(
+                    "Matera rejected the CLI session (signed out, expired, or its refresh token "
+                    f"was already used elsewhere). {CLI_HINT}") from None
+            source = "cli:vault"
+            try:
+                fresh = seed if is_live(seed.get("access_token")) else renew(seed)
+            except SessionRejected:
+                raise click.ClickException(f"Matera rejected the CLI session in the vault too. {CLI_HINT}") from None
+        save_cli(fresh)
+        return source, fresh["access_token"]
+
+
+def renew(rec: dict) -> dict:
+    if not refresh_usable(rec):
+        raise click.ClickException(f"The CLI session expired at {rec.get('refresh_expires_at')}. {CLI_HINT}")
+    return rotate(rec)
+
+
 def resolve_token() -> tuple[str, str]:
-    """(source, token): env, else a browser (saved for other machines), else the saved session."""
+    """(source, token): env, the CLI session here, a browser, the CLI session in the vault, a saved browser token."""
     env = env_token()
     if env:
         return "env", env
+    mine = cli_session_token(adopt=False)
+    if mine:
+        return mine
     found = list(browser_access_tokens())
     if found:
         browser, token = max(found, key=lambda lt: token_expiry(lt[1]))
         remember_browser_session(token, browser)
         return browser, token
-    return saved_token()
+    return cli_session_token(adopt=True) or saved_token()
+
+
+# --------------------------------------------------------------------------- #
+# Login: a throwaway browser window, watched over the DevTools protocol
+# --------------------------------------------------------------------------- #
+# Quiet time after the last token answer before the window is closed, so a
+# refresh the app makes right after signing in is captured too.
+LOGIN_SETTLE = 5
+
+CHROME_PATHS = {
+    "darwin": [
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    ],
+    "linux": ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "brave-browser"],
+}
+
+
+def tokens_from_body(text: str) -> tuple[str, str] | None:
+    """(access, refresh) from a sign-in answer (top level) or a refresh answer (under `result`)."""
+    try:
+        body = jsonlib.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(body, dict):
+        return None
+    for node in (body, body.get("result")):
+        if isinstance(node, dict) and node.get("access_token") and node.get("refresh_token"):
+            return node["access_token"], node["refresh_token"]
+    return None
+
+
+def is_token_request(method: str, url: str) -> bool:
+    """The two calls whose answers carry a token pair: the sign-in form and a refresh."""
+    path = url.split("?")[0]
+    return method == "POST" and path in (SIGN_IN_API, REFRESH_API)
+
+
+def chrome_binary(explicit: str | None = None, platform: str = sys.platform) -> str | None:
+    if explicit:
+        return explicit
+    for candidate in CHROME_PATHS.get("linux" if platform.startswith("linux") else platform, []):
+        found = candidate if os.path.isabs(candidate) and os.path.exists(candidate) else shutil.which(candidate)
+        if found:
+            return found
+    return None
+
+
+def chrome_command(binary: str, profile: Path) -> list[str]:
+    """A fresh Chrome on a throwaway profile; port 0 makes Chrome pick a free port and write it down."""
+    return [binary, f"--user-data-dir={profile}", "--remote-debugging-port=0", "--no-first-run",
+            "--no-default-browser-check", "--disable-sync", "--new-window", "about:blank"]
+
+
+class Page:
+    """One Chrome tab over its DevTools websocket; events are queued while a call waits."""
+
+    def __init__(self, ws_url: str):
+        self.ws = websocket.create_connection(ws_url, timeout=1, suppress_origin=True)
+        self.next_id = 0
+        self.events: list[dict] = []
+
+    def call(self, method: str, params: dict | None = None, timeout: float = 30) -> dict:
+        self.next_id += 1
+        self.ws.send(jsonlib.dumps({"id": self.next_id, "method": method, "params": params or {}}))
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            msg = self._recv()
+            if msg is None:
+                continue
+            if msg.get("id") == self.next_id:
+                return msg.get("result") or {}
+            if "method" in msg:
+                self.events.append(msg)
+        raise click.ClickException(f"The login browser did not answer {method}; run `matera login` again.")
+
+    def event(self) -> dict | None:
+        if self.events:
+            return self.events.pop(0)
+        msg = self._recv()
+        return msg if msg and "method" in msg else None
+
+    def _recv(self) -> dict | None:
+        try:
+            return jsonlib.loads(self.ws.recv())
+        except websocket.WebSocketTimeoutException:
+            return None
+
+    def close(self) -> None:
+        with contextlib.suppress(Exception):
+            self.ws.close()
+
+
+def devtools_page(profile: Path, proc: subprocess.Popen, timeout: float = 30) -> Page:
+    """Attach to the first tab of the Chrome started on `profile`."""
+    deadline = time.time() + timeout
+    port_file = profile / "DevToolsActivePort"
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            raise click.ClickException("The login browser exited at start; close other windows using it and retry.")
+        try:
+            port = int(port_file.read_text().split()[0])
+            with requests.get(f"http://127.0.0.1:{port}/json/list", timeout=2) as r:
+                pages = [t for t in r.json() if t.get("type") == "page"]
+            if pages:
+                return Page(pages[0]["webSocketDebuggerUrl"])
+        except (OSError, ValueError, IndexError, requests.RequestException):
+            pass
+        time.sleep(0.3)
+    raise click.ClickException("The login browser did not open its DevTools port; run `matera login` again.")
+
+
+def capture_tokens(page: Page, proc: subprocess.Popen, timeout: float) -> tuple[str, str]:
+    """Wait for the person to sign in; return the newest token pair the page received."""
+    inflight: set[str] = set()
+    pair, last = None, 0.0
+    deadline = time.time() + timeout
+    while True:
+        if pair and not inflight and time.time() - last > LOGIN_SETTLE:
+            return pair
+        if time.time() > deadline:
+            raise click.ClickException(f"No sign-in within {timeout:.0f}s; run `matera login` again.")
+        if proc.poll() is not None:
+            if pair and not inflight:
+                return pair
+            raise click.ClickException("The login window was closed before signing in; run `matera login` again.")
+        try:
+            ev = page.event()
+        except websocket.WebSocketException:
+            if pair and not inflight:
+                return pair
+            raise click.ClickException("The login window was closed before signing in; run `matera login` again.")
+        if not ev:
+            continue
+        params = ev.get("params") or {}
+        rid = params.get("requestId")
+        if ev["method"] == "Network.requestWillBeSent":
+            req = params.get("request") or {}
+            if is_token_request(req.get("method", ""), req.get("url", "")):
+                inflight.add(rid)
+        elif ev["method"] == "Network.loadingFinished" and rid in inflight:
+            body = page.call("Network.getResponseBody", {"requestId": rid})
+            text = base64.b64decode(body.get("body", "")).decode() if body.get("base64Encoded") else body.get("body", "")
+            got = tokens_from_body(text)
+            inflight.discard(rid)
+            if got:
+                pair, last = got, time.time()
+                log.info("Signed in; finishing up (the window closes by itself).")
+        elif ev["method"] == "Network.loadingFailed":
+            inflight.discard(rid)
+
+
+def browser_login(binary: str, timeout: float) -> tuple[str, str]:
+    """Open the sign-in page in a throwaway Chrome, capture the tokens, then destroy that profile.
+
+    Destroying the profile leaves the CLI as the only holder of the refresh token.
+    """
+    profile = Path(tempfile.mkdtemp(prefix="matera-login-"))
+    proc = subprocess.Popen(chrome_command(binary, profile), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    page = None
+    try:
+        page = devtools_page(profile, proc)
+        page.call("Network.enable")
+        page.call("Page.navigate", {"url": SIGN_IN_PAGE})
+        log.info("Sign in to Matera in the browser window that just opened (waiting up to %.0fs).", timeout)
+        return capture_tokens(page, proc, timeout)
+    finally:
+        if page:
+            page.close()
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        shutil.rmtree(profile, ignore_errors=True)
+
+
+def session_in_use(local: dict) -> str:
+    """Which kind of session the next command would use, without touching the network."""
+    if env_token():
+        return "env"
+    mine = local.get("cli")
+    if isinstance(mine, dict) and refresh_usable(mine):
+        return "cli"
+    if any(True for _ in browser_access_tokens()):
+        return "browser"
+    if adoptable(vault_cli(), local):
+        return "cli:vault"
+    if is_live(local.get("access_token")):
+        return "saved-browser"
+    return "none"
 
 
 # --------------------------------------------------------------------------- #
 # HTTP client
 # --------------------------------------------------------------------------- #
 class Matera:
-    """Bearer-token client over a borrowed browser access token."""
+    """Bearer-token client over a Matera access token."""
 
     def __init__(self, access_token: str, source: str = "", session: requests.Session | None = None):
         self.access_token = access_token
@@ -315,7 +675,8 @@ class Matera:
         url = path if path.startswith("http") else API + path
         r = self._send("GET", url, params=params, headers={"Authorization": f"Bearer {self.access_token}"})
         if r.status_code == 401:
-            hint = SYNC_HINT if self.source in ("vault", "local") else LOGIN_HINT
+            hint = (CLI_HINT if self.source.startswith("cli") else
+                    SYNC_HINT if self.source in ("vault", "local") else LOGIN_HINT)
             raise click.ClickException(f"401 — Matera rejected the {self.source or 'browser'} token. {hint}")
         if r.status_code == 403:
             raise click.ClickException(f"403 — this Matera account may not read {path}.")
@@ -506,7 +867,7 @@ LIMIT_OPT = click.option("--limit", type=int, default=None, help="Show at most N
 
 
 @click.group(context_settings={"help_option_names": ["-h", "--help"]},
-             epilog="\b\nExamples:\n  matera connect\n  matera documents --folder assemblées\n  matera sync --output ~/Matera")
+             epilog="\b\nExamples:\n  matera connect\n  matera login\n  matera documents --folder assemblées\n  matera sync --output ~/Matera")
 @click.option("--debug", is_flag=True, help="Log HTTP details to stderr.")
 def cli(debug):
     """Read a Matera copropriété account: documents, assemblies, accounts."""
@@ -516,7 +877,7 @@ def cli(debug):
 @cli.command(epilog="\b\nExamples:\n  matera connect\n  matera connect --json")
 @JSON_OPT
 def connect(as_json):
-    """Check that a live Matera token is available (browser, else the saved session)."""
+    """Check that a live Matera token is available and say where it comes from."""
     client = get_client()
     ctx = client.json("/api/v1/context")["result"]
     exp = jwt_claims(client.access_token).get("exp", 0)
@@ -539,38 +900,99 @@ def whoami(as_json):
     emit(data, as_json, lambda d: click.echo(f"{d['name']}\t{d['role']}/{d['access_level']}\tbuilding {d['building_id']}\t{d['email']}"))
 
 
+@cli.command(epilog="\b\nExamples:\n  matera login\n  matera login --timeout 900")
+@click.option("--timeout", type=float, default=600, show_default=True, help="Seconds to wait for the sign-in.")
+@click.option("--chrome", "chrome_path", envvar="MATERA_CHROME", help="Chrome/Chromium binary [env MATERA_CHROME].")
+@JSON_OPT
+def login(timeout, chrome_path, as_json):
+    """Sign in once in a throwaway browser window; the CLI then keeps and renews that session itself.
+
+    Matera's sign-in form requires reCAPTCHA, so the person signs in in a fresh
+    Chrome window (their own typing; the CLI never sees the password). The CLI
+    keeps the tokens Matera answers with, closes the window and deletes its
+    profile, so it is the only holder of the refresh token. Independent of any
+    browser you are signed in with. `matera auth-sync` then hands the session
+    to a machine without a browser.
+    """
+    if sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        raise click.ClickException(f"No display here to open the sign-in window. {CLI_HINT}")
+    binary = chrome_binary(chrome_path)
+    if not binary:
+        raise click.ClickException("No Chrome/Chromium found; install Google Chrome or pass --chrome PATH.")
+    access, refresh = browser_login(binary, timeout)
+    rec = cli_record(access, refresh)
+    with session_lock():
+        save_cli(rec)
+    if not Path(broker_helper()).exists():
+        CONFIG_PATH.with_suffix(".pending").unlink(missing_ok=True)  # no vault here: the file is the source
+    ctx = Matera(access, "cli").json("/api/v1/context")["result"]
+    data = {"logged_in": True, "person": (ctx.get("person") or {}).get("full_name"), "source": "cli",
+            "access_expires_at": rec["access_expires_at"], "refresh_expires_at": rec["refresh_expires_at"],
+            "config": str(CONFIG_PATH)}
+    emit(data, as_json, lambda d: click.echo(
+        f"logged in\t{d['person']}\tcli session until {d['refresh_expires_at']}\t{d['config']}"))
+    log.info("To hand this session to a machine without a browser: `matera auth-sync`.")
+
+
 @cli.command("auth-status", epilog="\b\nExamples:\n  matera auth-status\n  matera auth-status --json")
 @JSON_OPT
 def auth_status(as_json):
-    """Where the saved session lives and when it expires (no secrets)."""
+    """Which session is in use, where it is saved and when it expires (no secrets)."""
     meta = auth_broker("status") or {"connector": "matera", "source": "local" if CONFIG_PATH.exists() else "none",
                                      "pending": False, "last_sync": None}
     local = read_local()
+    mine = local.get("cli") if isinstance(local.get("cli"), dict) else {}
+    meta["in_use"] = session_in_use(local)
     meta["local"] = CONFIG_PATH.exists()
     meta["local_expires_at"] = local.get("expires_at")
     meta["local_live"] = is_live(local.get("access_token"))
+    meta["cli_session"] = bool(mine)
+    meta["cli_issued_at"] = mine.get("issued_at")
+    meta["cli_access_expires_at"] = mine.get("access_expires_at")
+    meta["cli_refresh_expires_at"] = mine.get("refresh_expires_at")
+    meta["cli_handed_over"] = local.get("cli_released")
     if CONFIG_PATH.with_suffix(".pending").exists():
         meta.update(source="pending", pending=True)
     emit(meta, as_json, lambda d: click.echo(
-        f"{d['source']}; pending={d['pending']}; local={d['local']}; "
+        f"in_use={d['in_use']}; {d['source']}; pending={d['pending']}; "
+        f"cli_session={d['cli_session']}; cli_refresh_expires_at={d['cli_refresh_expires_at']}; "
         f"local_expires_at={d['local_expires_at']}; local_live={d['local_live']}"))
 
 
 @cli.command("auth-sync", epilog="\b\nExamples:\n  matera auth-sync")
 def auth_sync():
-    """Save the browser's live session (if any) and push it to the vault; exits 3 while pending."""
+    """Push the saved sessions to the vault and hand the CLI session over; exits 3 while pending.
+
+    Also saves the browser's live token, if any. After the vault holds the CLI
+    session, this machine stops using it (back to the browser), so that the
+    machine without a browser can take it over: one CLI session serves one
+    machine.
+    """
     found = [] if env_token() else list(browser_access_tokens())
-    if found:
-        browser, token = max(found, key=lambda lt: token_expiry(lt[1]))
-        write_local(session_config(token, browser))
-    if not CONFIG_PATH.exists():
-        raise click.ClickException(f"No live Matera token in any local browser and no saved session. {LOGIN_HINT}")
-    meta = push_vault(read_local())
-    if not meta:
-        raise click.ClickException("vault broker `claudine-secret` unavailable; the local session is kept")
-    click.echo(jsonlib.dumps(meta))
-    if meta.get("pending"):
-        raise click.exceptions.Exit(3)
+    with session_lock():
+        if found:
+            browser, token = max(found, key=lambda lt: token_expiry(lt[1]))
+            write_local(read_local() | session_config(token, browser))
+        if not CONFIG_PATH.exists():
+            raise click.ClickException(f"No live Matera token in any local browser and no saved session. {LOGIN_HINT}")
+        local = read_local()
+        pushed = {k: v for k, v in local.items() if k != "cli_released"}
+        if "cli" not in pushed:
+            # Keep a CLI session handed over earlier: the vault is its only copy until it is taken over.
+            held = auth_broker("load").get("cli")
+            if held:
+                pushed["cli"] = held
+        meta = push_vault(pushed)
+        if not meta:
+            raise click.ClickException("vault broker `claudine-secret` unavailable; the local session is kept")
+        click.echo(jsonlib.dumps(meta))
+        if meta.get("pending"):
+            raise click.exceptions.Exit(3)
+        if isinstance(local.get("cli"), dict):
+            released = local["cli"].get("issued_at")
+            write_local({k: v for k, v in local.items() if k != "cli"} | {"cli_released": released}, pending=False)
+            log.info("CLI session handed to the vault; the machine without a browser takes it over on its "
+                     "next run, and this one goes back to the browser.")
 
 
 @cli.command(epilog="\b\nExamples:\n  matera folders\n  matera folders --json")
