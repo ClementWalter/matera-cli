@@ -18,9 +18,10 @@ this CLI reads that token out of a signed-in Chromium browser and never mints
 one. Refresh tokens are single-use: consuming the browser's would sign it out.
 Files are served from pre-signed URLs, so only listing needs the token.
 
-A browser token is also saved through the shared vault contract (the
-`claudine-secret` broker, then ~/.config/matera-cli/config.json), so a machine
-without a browser can use it until it expires.
+A browser token is also kept in ~/.config/matera-cli/config.json, and
+`matera auth-sync` pushes it to the vault through the shared vault contract (the
+`claudine-secret` broker), so a machine without a browser can use it until it
+expires.
 
 Reads: identity, document folders, documents (every file the account can see,
 council members included), general assemblies, accounting years and their
@@ -224,26 +225,22 @@ def push_vault(cfg: dict) -> dict:
     return meta
 
 
-def save_config(cfg: dict) -> None:
-    """Local working copy first, then a best-effort vault sync."""
-    write_local(cfg)
-    if not Path(broker_helper()).exists():
-        CONFIG_PATH.with_suffix(".pending").unlink(missing_ok=True)  # no vault here: the file is the source
-        return
-    meta = push_vault(cfg)
-    if meta.get("pending") or meta.get("source") != "vault":
-        log.warning("session saved locally; vault synchronization is pending (`matera auth-sync`)")
-
-
 def session_config(token: str, browser: str) -> dict:
     return {"access_token": token, "browser": browser, "expires_at": iso_time(token_expiry(token))}
 
 
 def remember_browser_session(token: str, browser: str) -> None:
-    """Save a browser token unless the working copy already holds it."""
+    """Keep a new browser token in the local working copy only.
+
+    The vault is written by `matera auth-sync` alone: on the Mac each vault
+    write asks for Touch ID, and the browser renews its token every 15 minutes.
+    The `.pending` marker stays while a vault exists that lacks this copy.
+    """
     if read_local().get("access_token") == token:
         return
-    save_config(session_config(token, browser))
+    write_local(session_config(token, browser))
+    if not Path(broker_helper()).exists():
+        CONFIG_PATH.with_suffix(".pending").unlink(missing_ok=True)  # no vault here: the file is the source
 
 
 def saved_sessions() -> list[tuple[str, dict]]:

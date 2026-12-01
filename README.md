@@ -14,9 +14,9 @@ Matera has no public API. This tool uses the private JSON API behind
 app.matera.eu, authenticated with the access token the web app keeps in your
 browser. It never refreshes credentials, so it cannot sign your browser out.
 
-The token it reads is saved to `~/.config/matera-cli/config.json` (chmod 600)
-and, when the optional `claudine-secret` vault broker is installed, to the
-1Password vault. A machine without a browser (a Linux box) uses that saved
+The token it reads is saved to `~/.config/matera-cli/config.json` (chmod 600).
+`matera auth-sync` pushes it to the 1Password vault through the optional
+`claudine-secret` broker; ordinary runs never write the vault. A machine without a browser (a Linux box) uses that saved
 token. Matera access tokens live 15 minutes, so on such a machine: sign in at
 app.matera.eu in the Mac's browser, run `matera auth-sync` there, and use the
 box within 15 minutes.

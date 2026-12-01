@@ -222,23 +222,12 @@ def test_local_copy_is_private(m, browser, isolated_config):
     assert stat.S_IMODE(isolated_config.stat().st_mode) == 0o600
 
 
-def test_browser_token_pushed_to_vault_on_stdin(m, browser, broker):
+def test_browser_token_not_pushed_to_vault(m, browser, broker):
     m.resolve_token()
-    assert json.loads((broker / "saved.json").read_text())["access_token"] == browser
+    assert broker_calls(broker) == []
 
 
-def test_token_never_in_broker_argv(m, browser, broker):
-    m.resolve_token()
-    assert browser not in json.dumps(broker_calls(broker))
-
-
-def test_vault_save_clears_pending_marker(m, browser, broker, isolated_config):
-    m.resolve_token()
-    assert not isolated_config.with_suffix(".pending").exists()
-
-
-def test_pending_vault_save_keeps_marker(m, browser, broker, isolated_config):
-    (broker / "pending").touch()
+def test_browser_token_marked_pending_when_vault_exists(m, browser, broker, isolated_config):
     m.resolve_token()
     assert isolated_config.with_suffix(".pending").exists()
 
@@ -248,10 +237,34 @@ def test_without_broker_local_copy_is_the_source(m, browser, isolated_config):
     assert not isolated_config.with_suffix(".pending").exists()
 
 
-def test_same_browser_token_not_saved_twice(m, browser, broker):
+def test_auth_sync_pushes_to_vault_on_stdin(m, browser, broker):
+    CliRunner().invoke(m.cli, ["auth-sync"])
+    assert json.loads((broker / "saved.json").read_text())["access_token"] == browser
+
+
+def test_auth_sync_keeps_token_out_of_broker_argv(m, browser, broker):
+    CliRunner().invoke(m.cli, ["auth-sync"])
+    assert browser not in json.dumps(broker_calls(broker))
+
+
+def test_auth_sync_clears_pending_marker(m, browser, broker, isolated_config):
     m.resolve_token()
+    CliRunner().invoke(m.cli, ["auth-sync"])
+    assert not isolated_config.with_suffix(".pending").exists()
+
+
+def test_auth_sync_keeps_marker_while_vault_pending(m, browser, broker, isolated_config):
+    (broker / "pending").touch()
+    CliRunner().invoke(m.cli, ["auth-sync"])
+    assert isolated_config.with_suffix(".pending").exists()
+
+
+def test_same_browser_token_written_once(m, browser, isolated_config, monkeypatch):
     m.resolve_token()
-    assert [c[1] for c in broker_calls(broker)] == ["save"]
+    writes = []
+    monkeypatch.setattr(m, "write_local", writes.append)
+    m.resolve_token()
+    assert writes == []
 
 
 def test_no_browser_uses_vault(m, no_browser, broker):
